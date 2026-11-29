@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéCatch VN – Chuyển tài khoản (thử nghiệm)
 // @namespace    https://github.com/hoksilato/pokecatch-vn-scripts
-// @version      0.1.0
+// @version      0.1.1
 // @updateURL    https://raw.githubusercontent.com/hoksilato/pokecatch-vn-scripts/main/pokecatch-accounts.meta.js
 // @downloadURL  https://raw.githubusercontent.com/hoksilato/pokecatch-vn-scripts/main/pokecatch-accounts.user.js
 // @match        https://pokecatchvn.xyz/*
@@ -21,6 +21,7 @@
   const accounts = () => JSON.parse(local.getItem(registry) || '[]');
   const id = session.getItem(selection) || '';
   const scope = id ? prefix + id + ':' : '';
+  const views = new WeakMap();
 
   // The original account keeps the game's existing keys. Its clear() must
   // preserve every managed account, including the private selector metadata.
@@ -38,10 +39,10 @@
       },
       clear() { keys().forEach(key => store.removeItem(scope + key)); },
     };
-    return new Proxy(Object.create(Storage.prototype), {
+    const view = new Proxy(Object.create(Storage.prototype), {
       get(target, key) {
         if (key === 'length') return keys().length;
-        if (Object.hasOwn(methods, key)) return methods[key];
+        if (key in target) return Reflect.get(target, key);
         if (typeof key === 'symbol') return Reflect.get(target, key);
         return methods.getItem(key) ?? undefined;
       },
@@ -54,13 +55,44 @@
         if (value !== null) return { value, enumerable: true, configurable: true, writable: true };
       },
     });
+    views.set(view, { methods, keys });
+    return view;
   }
   if (document.readyState !== 'loading' || document.querySelector('#trainer-btn')) return;
-  // Native storage events expose the raw key and value across same-origin
-  // tabs. This prototype supports switching in one game tab only.
-  window.addEventListener('storage', event => event.stopImmediatePropagation(), true);
-  for (const [name, store] of [['localStorage', local], ['sessionStorage', session]]) {
-    Object.defineProperty(window, name, { value: storageView(store), configurable: true });
+  if (!id) {
+    // Keep Chrome's actual Storage instances and its cross-tab notifications
+    // for the original account. A game reset must preserve managed slots.
+    const clear = Storage.prototype.clear;
+    Storage.prototype.clear = function () {
+      if (this !== local && this !== session) return clear.call(this);
+      for (const key of Object.keys(this)) {
+        if (!key.startsWith(prefix)) this.removeItem(key);
+      }
+    };
+    window.addEventListener('storage', event => {
+      if (event.key?.startsWith(prefix)) event.stopImmediatePropagation();
+    }, true);
+  } else {
+    // Forward explicit prototype calls as well as ordinary instance calls.
+    // Native Storage methods reject a Proxy as their receiver.
+    for (const name of ['key', 'getItem', 'setItem', 'removeItem', 'clear']) {
+      const native = Storage.prototype[name];
+      Storage.prototype[name] = function (...args) {
+        const view = views.get(this);
+        return view ? view.methods[name](...args) : native.apply(this, args);
+      };
+    }
+    const length = Object.getOwnPropertyDescriptor(Storage.prototype, 'length');
+    Object.defineProperty(Storage.prototype, 'length', {
+      ...length, get() {
+        const view = views.get(this);
+        return view ? view.keys().length : length.get.call(this);
+      },
+    });
+    window.addEventListener('storage', event => event.stopImmediatePropagation(), true);
+    for (const [name, store] of [['localStorage', local], ['sessionStorage', session]]) {
+      Object.defineProperty(window, name, { value: storageView(store), configurable: true });
+    }
   }
 
   function mount() {
